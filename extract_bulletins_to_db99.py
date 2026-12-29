@@ -28,6 +28,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from urllib.parse import unquote, urlparse
 
@@ -1128,6 +1129,11 @@ def main():
         params,
     )
     churches = cur.fetchall()
+    # The coordinator has no DB work while the worker pool runs, potentially
+    # for hours. Release its cursor/connection instead of retaining an idle
+    # connection that db99 can expire before the final scrape_log INSERT.
+    cur.close()
+    conn.close()
     if args.limit:
         churches = churches[: args.limit]
 
@@ -1146,6 +1152,7 @@ def main():
         "skipped": 0,
         "errors": 0,
         "stopped_early": False,
+        "worker_failures": 0,
     }
 
     max_runtime_s = args.max_runtime_minutes * 60 if args.max_runtime_minutes else 0
@@ -1250,7 +1257,18 @@ def main():
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
             futures = [pool.submit(worker, (i, c)) for i, c in enumerate(churches)]
             try:
-                for _ in as_completed(futures):
+                for future in as_completed(futures):
+                    if not future.cancelled():
+                        # Connection/setup errors can occur before a worker's
+                        # own error handler. Surface them rather than quietly
+                        # counting a failed future as completed.
+                        try:
+                            future.result()
+                        except Exception as exc:
+                            with lock:
+                                totals["errors"] += 1
+                                totals["worker_failures"] += 1
+                            print(f"  [ERR] Worker failed: {exc}", flush=True)
                     # Stop cleanly before the cron kills us, so watermarks survive
                     # and the next run resumes from the frontier.
                     if max_runtime_s and (time.time() - start) > max_runtime_s:
@@ -1286,29 +1304,6 @@ def main():
 
     elapsed = time.time() - start
 
-    # Log the run
-    cur.execute(
-        """
-        INSERT INTO scrape_log (
-            scrape_type, completed_at, status,
-            communities_scraped, churches_scraped, services_upserted,
-            errors, notes
-        ) VALUES (%s, NOW(), %s, %s, %s, %s, %s, %s)
-    """,
-        (
-            "bulletin_extraction",
-            "completed" if totals["errors"] == 0 else "partial",
-            len(set(c["state_code"] for c in churches)),
-            totals["discovered"],
-            totals["names_inserted"],
-            str(totals["errors"]) if totals["errors"] else None,
-            f"discovered={totals['discovered']} pdfs={totals['pdfs_extracted']} "
-            f"names={totals['names_inserted']} skip={totals['skipped']} "
-            f"err={totals['errors']} in {elapsed:.0f}s"
-            + (" [runtime-cap]" if totals["stopped_early"] else " [queue-drained]"),
-        ),
-    )
-
     print(f"\n{'='*60}")
     print("  BULLETIN EXTRACTION SUMMARY")
     print(f"{'='*60}")
@@ -1319,9 +1314,6 @@ def main():
     print(f"  Skipped (fresh): {totals['skipped']}")
     print(f"  Errors: {totals['errors']}")
     print(f"  Time: {elapsed:.0f}s ({elapsed/60:.1f} min)")
-    print("[OK] Done!")
-
-    conn.close()
 
     # Exit code describes the RUN, not whether any single church errored.
     #
@@ -1349,15 +1341,60 @@ def main():
         processed >= MIN_SAMPLE and totals["pdfs_extracted"] == 0 and totals["names_inserted"] == 0
     )
     mostly_errors = processed >= MIN_SAMPLE and totals["errors"] / processed > 0.25
-    if no_output or mostly_errors:
+    if no_output or mostly_errors or totals["worker_failures"]:
         reason = (
             "no PDFs or names extracted"
             if no_output
-            else (f"{totals['errors']}/{processed} churches errored")
+            else f"{totals['errors']}/{processed} churches errored ({totals['worker_failures']} worker failures)"
         )
         print(f"[ERR] Run failed: {reason}")
+        run_failed = True
+    else:
+        run_failed = False
+
+    # Open a new connection only for the final log write. Never replay this
+    # INSERT after an ambiguous disconnect: it is not an idempotent operation.
+    status = "completed"
+    if run_failed:
+        status = "failed"
+    elif totals["errors"] or totals["stopped_early"]:
+        status = "partial"
+    if totals["worker_failures"]:
+        completion_note = " [worker-failure]"
+    elif totals["stopped_early"]:
+        completion_note = " [runtime-cap]"
+    else:
+        completion_note = " [queue-drained]"
+    try:
+        with closing(get_connection()) as log_conn:
+            with log_conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO scrape_log (
+                        scrape_type, completed_at, status,
+                        communities_scraped, churches_scraped, services_upserted,
+                        errors, notes
+                    ) VALUES (%s, NOW(), %s, %s, %s, %s, %s, %s)
+                """,
+                    (
+                        "bulletin_extraction",
+                        status,
+                        len(set(c["state_code"] for c in churches)),
+                        totals["discovered"],
+                        totals["names_inserted"],
+                        str(totals["errors"]) if totals["errors"] else None,
+                        f"discovered={totals['discovered']} pdfs={totals['pdfs_extracted']} "
+                        f"names={totals['names_inserted']} skip={totals['skipped']} "
+                        f"err={totals['errors']} in {elapsed:.0f}s" + completion_note,
+                    ),
+                )
+    except Exception as exc:
+        print(f"[ERR] Unable to record scrape_log: {exc}", flush=True)
         return 1
-    return 0
+
+    if not run_failed:
+        print("[OK] Done!")
+    return int(run_failed)
 
 
 if __name__ == "__main__":

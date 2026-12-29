@@ -99,30 +99,30 @@ def corpus_is_stale():
     asks the opposite question — is anything overdue right now?
     """
     try:
+        from contextlib import closing
+
         from rescore_names_sql import get_connection
 
-        conn = get_connection()
-        cur = conn.cursor()
-        cur.execute(
-            """
-            SELECT DATEDIFF(NOW(), MIN(c.bulletin_checked_at)) AS oldest_days
-            FROM church c
-            WHERE c.website_url IS NOT NULL AND c.website_url <> ''
-              AND c.website_url NOT LIKE '%%facebook.com%%'
-              AND c.website_url NOT LIKE '%%diocese%%'
-              AND c.website_url NOT LIKE '%%archdiocese%%'
-              AND EXISTS (SELECT 1 FROM bulletin_source bs
-                          WHERE bs.church_id = c.church_id)
-            """
-        )
-        oldest = (cur.fetchone() or {}).get("oldest_days")
-        conn.close()
+        with closing(get_connection()) as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT DATEDIFF(NOW(), MIN(c.bulletin_checked_at)) AS oldest_days
+                FROM church c
+                WHERE c.website_url IS NOT NULL AND c.website_url <> ''
+                  AND c.website_url NOT LIKE '%%facebook.com%%'
+                  AND c.website_url NOT LIKE '%%diocese%%'
+                  AND c.website_url NOT LIKE '%%archdiocese%%'
+                  AND EXISTS (SELECT 1 FROM bulletin_source bs
+                              WHERE bs.church_id = c.church_id)
+                """
+            )
+            oldest = (cur.fetchone() or {}).get("oldest_days")
         if oldest is None:
-            return False, None
+            return True, None
         return oldest > CORPUS_STALE_AFTER_DAYS, int(oldest)
     except Exception as e:
         log(f"  [WARN] corpus freshness check failed: {e}")
-        return False, None
+        return True, None
 
 
 def run_sharded_bulletin_sweep(deadline_minutes):
@@ -373,14 +373,23 @@ def main():
         # like, and no per-run check can see it.
         stale, oldest = corpus_is_stale()
         if stale:
-            log(
-                f"  [ERR] nothing due, but the oldest parish was checked "
-                f"{oldest} days ago (> {CORPUS_STALE_AFTER_DAYS}) — sweep is stalled"
-            )
+            if oldest is None:
+                log("  [ERR] nothing due, but corpus freshness could not be verified")
+            else:
+                log(
+                    f"  [ERR] nothing due, but the oldest parish was checked "
+                    f"{oldest} days ago (> {CORPUS_STALE_AFTER_DAYS}) — sweep is stalled"
+                )
             results["verify"] = False
         else:
-            log(f"  [OK] nothing due; oldest parish checked {oldest} day(s) ago")
-            results["verify"] = True
+            log(f"  [--] nothing due; oldest parish attempted {oldest} day(s) ago")
+            # Supervisors may already have processed the queue. Prove recent
+            # data exists, not that this particular no-op produced it.
+            results["verify"] = run_cmd(
+                [sys.executable, "verify_bulletin_run.py", "--days", "7", "--no-telegram"],
+                "Verify recent bulletin output (no-op run)",
+                timeout_seconds=300,
+            )
     else:
         run_minutes = max(int((time.time() - start) / 60) + 5, 10)
         results["verify"] = run_cmd(
@@ -407,7 +416,13 @@ def main():
     log("DAILY PIPELINE SUMMARY")
     log("=" * 60)
     for step, ok in results.items():
-        tag = "[OK]" if ok else ("[WARN]" if step in non_critical else "[ERR]")
+        tag = (
+            "[SKIP]"
+            if step == "bulletins" and nothing_was_due
+            else "[OK]"
+            if ok
+            else ("[WARN]" if step in non_critical else "[ERR]")
+        )
         log(f"  {tag} {step}")
     log(f"  Total: {elapsed:.0f}s ({elapsed/60:.1f} min)")
 

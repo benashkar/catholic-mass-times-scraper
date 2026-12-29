@@ -52,6 +52,7 @@ import hashlib
 import math
 import os
 import sys
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -724,13 +725,18 @@ def main():
     mode = "COMMIT" if args.commit else "DRY-RUN"
     print(f"[OK] DiscoverMass -> db99  state={state_code}  mode={mode}")
 
-    conn = get_connection()
-    cur = conn.cursor()
-
-    existing = load_existing_churches(cur, state_code)
+    # Read the existing snapshot, then release the connection during HTTP
+    # fetches and parsing. Commit uses a fresh scoped connection.
+    with closing(get_connection()) as read_conn, read_conn.cursor() as cur:
+        existing = load_existing_churches(cur, state_code)
     print(f"[OK] loaded {len(existing)} existing {state_code} church rows (read-only)")
 
     slugs = enumerate_parishes(state=state_code, limit=args.limit)
+    if not slugs:
+        print(
+            f"[ERR] No parishes enumerated for {state_code}; source unavailable or enumeration failed"
+        )
+        return 1
     print(f"[OK] enumerated {len(slugs)} DiscoverMass parishes")
 
     # Stale-only refresh: skip parishes whose matching church row was scraped
@@ -809,35 +815,40 @@ def main():
             )
 
     stats["distinct_matched"] = len(matched_ids)
+    if stats["parsed_ok"] == 0 and stats["parse_fail"] > 0:
+        print_report(state_code, stats, plan, samples_n=args.samples)
+        print("[ERR] All attempted parish parses failed; no changes written")
+        return 1
 
     if args.commit:
         # Guarded write path — Phase 2 will not reach here.
         print("[OK] --commit set: writing plan to db99 ...")
         written = 0
-        for p in plan:
-            if p["decision"] == "AMBIGUOUS":
-                continue
-            _commit_plan(cur, p)
-            written += 1
-        # Invariant cleanup: for any church in this state now served by DiscoverMass
-        # (>=1 active dm- service), retire its still-active stale CatholicIndex
-        # services. Keeps data consistent even if a run only reached some parishes
-        # (e.g. proxy throttling). Churches DM gave 0 services keep their old schedule.
-        cur.execute(
-            """
-            UPDATE service s
-            JOIN (SELECT DISTINCT church_id FROM service
-                  WHERE is_active=1 AND source_service_id LIKE 'dm-%%') dm
-                 ON dm.church_id = s.church_id
-            JOIN church c ON c.church_id = s.church_id
-            SET s.is_active = 0
-            WHERE c.state_code = %s AND s.is_active = 1
-              AND s.source_service_id NOT LIKE 'dm-%%'
-            """,
-            (state_code,),
-        )
-        retired = cur.rowcount
-        conn.commit()  # explicit — do not rely on implicit/autocommit
+        with closing(get_connection()) as conn, conn.cursor() as cur:
+            for p in plan:
+                if p["decision"] == "AMBIGUOUS":
+                    continue
+                _commit_plan(cur, p)
+                written += 1
+            # Invariant cleanup: for any church in this state now served by DiscoverMass
+            # (>=1 active dm- service), retire its still-active stale CatholicIndex
+            # services. Keeps data consistent even if a run only reached some parishes
+            # (e.g. proxy throttling). Churches DM gave 0 services keep their old schedule.
+            cur.execute(
+                """
+                UPDATE service s
+                JOIN (SELECT DISTINCT church_id FROM service
+                      WHERE is_active=1 AND source_service_id LIKE 'dm-%%') dm
+                     ON dm.church_id = s.church_id
+                JOIN church c ON c.church_id = s.church_id
+                SET s.is_active = 0
+                WHERE c.state_code = %s AND s.is_active = 1
+                  AND s.source_service_id NOT LIKE 'dm-%%'
+                """,
+                (state_code,),
+            )
+            retired = cur.rowcount
+            conn.commit()  # explicit — do not rely on implicit/autocommit
         print(
             f"[OK] wrote {written} parishes (skipped {stats['ambiguous']} ambiguous); "
             f"retired {retired} stale services; committed"
@@ -847,7 +858,6 @@ def main():
 
     print_report(state_code, stats, plan, samples_n=args.samples)
 
-    conn.close()
     return 0
 
 
