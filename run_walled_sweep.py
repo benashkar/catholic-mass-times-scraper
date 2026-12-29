@@ -154,14 +154,19 @@ def main():
         return 0
 
     ok = 0
+    failed = []
     for st, _ in todays:
         print(f"\n=== {st} ===", flush=True)
         if run_state(st, budget):
             ok += 1
+        else:
+            failed.append(st)
         time.sleep(3)
 
     summary = f"walled sweep done: {ok}/{len(todays)} states completed cleanly"
     print("\n" + summary, flush=True)
+    if failed:
+        print(f"[ERR] States incomplete: {', '.join(failed)}", flush=True)
 
     # Report, or this cron is invisible. A Render one-off's stdout is not
     # retrievable (GET /v1/logs returns logs: null once it exits), so a job that
@@ -179,9 +184,8 @@ def main():
         )
     except Exception as exc:  # reporting must never fail the run
         print(f"  [WARN] telegram: {exc}", flush=True)
-    # Exit 0 even on per-state failures: the watermark makes them resumable, and
-    # a red cron for one OOM'd state would train everyone to ignore the alarm.
-    return 0
+    # Partial work is preserved, but an incomplete run is not a success.
+    return int(bool(failed))
 
 
 if __name__ == "__main__":
